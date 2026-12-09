@@ -35,7 +35,8 @@
 
 /* Private define ------------------------------------------------------------*/
 /* USER CODE BEGIN PD */
-
+#define VALVE_OPEN_TIME_MS 5000U
+#define VALVE_CLOSE_TIME_MS 5000U
 /* USER CODE END PD */
 
 /* Private macro -------------------------------------------------------------*/
@@ -103,15 +104,25 @@ int main(void)
   uint32_t last_tick = HAL_GetTick();
   PressureData_t p_data = {0};
   printf("STM32F407 RS485 Pressure Sensor Ready.\r\n");
+
+  //电磁阀初始化
+  uint8_t valve_is_open = 0;
+  uint32_t valve_last_tick = HAL_GetTick();
+  HAL_GPIO_WritePin(VALVE1_GPIO_Port, VALVE1_Pin, GPIO_PIN_RESET);
+
+
+
   /* USER CODE END 2 */
 
   /* Infinite loop */
   /* USER CODE BEGIN WHILE */
   while (1)
   {
-    if (HAL_GetTick() - last_tick >= 500)
+    uint32_t now = HAL_GetTick();
+    /* 1. 每 500ms 采集一次压力传感器 */
+    if (now - last_tick >= 500)
     {
-      last_tick = HAL_GetTick();
+      last_tick = now;
       RS485_Modbus_Request();
     }
     if (RS485_Modbus_Parse(&p_data))
@@ -120,6 +131,27 @@ int main(void)
       printf("Pressure = %.*f %s (raw=%d, dec=%u)\r\n",
              (int)p_data.decimals, p_data.value, p_data.unit_str,
              p_data.raw_value, p_data.decimals);
+    }
+    /* 2. 电磁阀非阻塞周期性启停 */
+    if (valve_is_open)
+    {
+      if (now - valve_last_tick >= VALVE_OPEN_TIME_MS)
+      {
+        valve_last_tick = now;
+        valve_is_open   = 0;
+        HAL_GPIO_WritePin(VALVE1_GPIO_Port, VALVE1_Pin, GPIO_PIN_RESET);
+        printf("Valve CLOSE\r\n");
+      }
+    }
+    else
+    {
+      if (now - valve_last_tick >= VALVE_CLOSE_TIME_MS)
+      {
+        valve_last_tick = now;
+        valve_is_open   = 1;
+        HAL_GPIO_WritePin(VALVE1_GPIO_Port, VALVE1_Pin, GPIO_PIN_SET);
+        printf("Valve OPEN\r\n");
+      }
     }
     /* USER CODE END WHILE */
 
