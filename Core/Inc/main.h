@@ -61,6 +61,8 @@ void Error_Handler(void);
 #define LED0_GPIO_Port GPIOF
 #define VALVE1_Pin GPIO_PIN_0
 #define VALVE1_GPIO_Port GPIOC
+#define PUMP1_Pin GPIO_PIN_1
+#define PUMP1_GPIO_Port GPIOC
 
 /* USER CODE BEGIN Private defines */
 

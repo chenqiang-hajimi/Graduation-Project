@@ -30,13 +30,20 @@
 
 /* Private typedef -----------------------------------------------------------*/
 /* USER CODE BEGIN PTD */
-
+typedef enum {
+  GAS_STATE_IDLE = 0,       //空闲（阀关，泵停）
+  GAS_STATE_VALVE_PRE_OPEN, //已开阀，延时等待阀门完全打开
+  GAS_STATE_SAMPLING,       //开泵采用中（阀开，泵开）
+  GAS_STATE_PUMP_POST_STOP  //已停泵，延时等待管路泄压后再关阀
+}GasState_t;
 /* USER CODE END PTD */
 
 /* Private define ------------------------------------------------------------*/
 /* USER CODE BEGIN PD */
-#define VALVE_OPEN_TIME_MS 5000U
-#define VALVE_CLOSE_TIME_MS 5000U
+#define GAS_IDLE_TIME_MS 5000U          //两次采样之间的间隔时间
+#define GAS_VAVLE_LEAD_TIME_MS 500U     //开阀后延时多久开泵
+#define GAS_SAMPLE_TIME_MS 5000U        //开泵采样持续时间
+#define GAS_VAVLE_LAG_TIME_MS 500U      //停泵后延时多久关阀泄压
 /* USER CODE END PD */
 
 /* Private macro -------------------------------------------------------------*/
@@ -105,13 +112,11 @@ int main(void)
   PressureData_t p_data = {0};
   printf("STM32F407 RS485 Pressure Sensor Ready.\r\n");
 
-  //电磁阀初始化
-  uint8_t valve_is_open = 0;
-  uint32_t valve_last_tick = HAL_GetTick();
+  //气路安全初始化，上电默认全关
+  GasState_t gas_state = GAS_STATE_IDLE;
+  uint32_t gas_state_tick= HAL_GetTick();
   HAL_GPIO_WritePin(VALVE1_GPIO_Port, VALVE1_Pin, GPIO_PIN_RESET);
-
-
-
+  HAL_GPIO_WritePin(PUMP1_GPIO_Port, PUMP1_Pin, GPIO_PIN_RESET);
   /* USER CODE END 2 */
 
   /* Infinite loop */
@@ -132,27 +137,52 @@ int main(void)
              (int)p_data.decimals, p_data.value, p_data.unit_str,
              p_data.raw_value, p_data.decimals);
     }
-    /* 2. 电磁阀非阻塞周期性启停 */
-    if (valve_is_open)
-    {
-      if (now - valve_last_tick >= VALVE_OPEN_TIME_MS)
-      {
-        valve_last_tick = now;
-        valve_is_open   = 0;
+    /* 2. 气路非阻塞时序状态机：开阀-->开泵采样-->停泵-->关阀 */
+    switch (gas_state) {
+      case GAS_STATE_IDLE:     //开阀
+        if (now - gas_state_tick >= GAS_SAMPLE_TIME_MS) {
+          gas_state_tick = now;
+          HAL_GPIO_WritePin(VALVE1_GPIO_Port, VALVE1_Pin, GPIO_PIN_SET);
+          gas_state = GAS_STATE_VALVE_PRE_OPEN;
+          printf("[Gas] 1. Valve OPEN\r\n");
+        }
+        break;
+
+      case GAS_STATE_VALVE_PRE_OPEN:       //开泵
+        if (now - gas_state_tick >= GAS_VAVLE_LEAD_TIME_MS) {
+          gas_state_tick = now;
+          HAL_GPIO_WritePin(PUMP1_GPIO_Port, PUMP1_Pin, GPIO_PIN_SET);
+          gas_state = GAS_STATE_SAMPLING;
+          printf("[Gas] 2. Pump ON (Sampling)\r\n)");
+        }
+        break;
+
+      case GAS_STATE_SAMPLING:      //关泵
+        if (now - gas_state_tick >= GAS_SAMPLE_TIME_MS) {
+          gas_state_tick = now;
+          HAL_GPIO_WritePin(PUMP1_GPIO_Port, PUMP1_Pin, GPIO_PIN_RESET);
+          gas_state = GAS_STATE_PUMP_POST_STOP;
+          printf("[Gas] 3. Pump OFF\r\n)");
+        }
+        break;
+
+      case GAS_STATE_PUMP_POST_STOP:       //关阀
+        if (now - gas_state_tick >= GAS_VAVLE_LAG_TIME_MS) {
+          gas_state_tick = now;
+          HAL_GPIO_WritePin(VALVE1_GPIO_Port, VALVE1_Pin, GPIO_PIN_RESET);
+          gas_state = GAS_STATE_IDLE;
+          printf("[Gas] 4. Valve CLOSE\r\n");
+        }
+        break;
+
+      default:
+        HAL_GPIO_WritePin(PUMP1_GPIO_Port, PUMP1_Pin, GPIO_PIN_RESET);
         HAL_GPIO_WritePin(VALVE1_GPIO_Port, VALVE1_Pin, GPIO_PIN_RESET);
-        printf("Valve CLOSE\r\n");
-      }
+        gas_state = GAS_STATE_IDLE;
+        gas_state_tick = now;
+        break;
     }
-    else
-    {
-      if (now - valve_last_tick >= VALVE_CLOSE_TIME_MS)
-      {
-        valve_last_tick = now;
-        valve_is_open   = 1;
-        HAL_GPIO_WritePin(VALVE1_GPIO_Port, VALVE1_Pin, GPIO_PIN_SET);
-        printf("Valve OPEN\r\n");
-      }
-    }
+
     /* USER CODE END WHILE */
 
     /* USER CODE BEGIN 3 */
