@@ -19,12 +19,14 @@
 /* Includes ------------------------------------------------------------------*/
 #include "main.h"
 #include "dma.h"
+#include "spi.h"
 #include "usart.h"
 #include "gpio.h"
 
 /* Private includes ----------------------------------------------------------*/
 /* USER CODE BEGIN Includes */
 #include "rs485_modbus.h"
+#include "lcd_ui.h"
 #include "stdio.h"
 /* USER CODE END Includes */
 
@@ -40,10 +42,14 @@ typedef enum {
 
 /* Private define ------------------------------------------------------------*/
 /* USER CODE BEGIN PD */
-#define GAS_IDLE_TIME_MS 5000U          //两次采样之间的间隔时间
-#define GAS_VAVLE_LEAD_TIME_MS 500U     //开阀后延时多久开泵
-#define GAS_SAMPLE_TIME_MS 5000U        //开泵采样持续时间
-#define GAS_VAVLE_LAG_TIME_MS 500U      //停泵后延时多久关阀泄压
+#define GAS_IDLE_TIME_MS 10000U         //两次采样之间的间隔时间 (10s)
+#define GAS_VAVLE_LEAD_TIME_MS 500U     //开阀后延时多久开泵 (0.5s)
+#define GAS_SAMPLE_TIME_MS 10000U       //开泵采样持续时间 (10s)
+#define GAS_VAVLE_LAG_TIME_MS 500U      //停泵后延时多久关阀泄压 (0.5s)
+#define GAS_CYCLE_TOTAL_MS (GAS_IDLE_TIME_MS + GAS_VAVLE_LEAD_TIME_MS + GAS_SAMPLE_TIME_MS + GAS_VAVLE_LAG_TIME_MS)
+#define LCD_UI_REFRESH_MS    100U       //屏幕刷新周期 (10Hz 局部刷新)
+#define PRESSURE_BLOCK_KPA   (-35.0f)   //管路/滤芯堵塞负压报警阈值 (量程 ±100 kPa)
+#define PRESSURE_RECOVER_KPA (-25.0f)   //堵塞报警恢复阈值 (回差防抖动)
 /* USER CODE END PD */
 
 /* Private macro -------------------------------------------------------------*/
@@ -106,17 +112,27 @@ int main(void)
   MX_DMA_Init();
   MX_USART1_UART_Init();
   MX_USART2_UART_Init();
+  MX_SPI1_Init();
   /* USER CODE BEGIN 2 */
   RS485_Modbus_Init();
   uint32_t last_tick = HAL_GetTick();
   PressureData_t p_data = {0};
+  uint8_t pressure_valid = 0;
+  uint8_t pressure_alarm = 0;
   printf("STM32F407 RS485 Pressure Sensor Ready.\r\n");
 
   //气路安全初始化，上电默认全关
   GasState_t gas_state = GAS_STATE_IDLE;
-  uint32_t gas_state_tick= HAL_GetTick();
+  uint32_t gas_state_tick = HAL_GetTick();
+  uint8_t valve_open = 0;
+  uint8_t pump_on = 0;
   HAL_GPIO_WritePin(VALVE1_GPIO_Port, VALVE1_Pin, GPIO_PIN_RESET);
   HAL_GPIO_WritePin(PUMP1_GPIO_Port, PUMP1_Pin, GPIO_PIN_RESET);
+
+  //初始化 2 寸 IPS 屏幕与主界面
+  LCD_UI_Init();
+  uint32_t ui_last_tick = HAL_GetTick();
+  uint8_t ui_need_refresh = 1;
   /* USER CODE END 2 */
 
   /* Infinite loop */
@@ -132,18 +148,35 @@ int main(void)
     }
     if (RS485_Modbus_Parse(&p_data))
     {
+      pressure_valid = 1;
+      /* 管路负压堵塞判断（带回差） */
+      if (!pressure_alarm && p_data.value <= PRESSURE_BLOCK_KPA)
+      {
+        pressure_alarm = 1;
+        printf("[Alarm] Pipeline BLOCKED! Pressure = %.*f kPa\r\n",
+               (int)p_data.decimals, p_data.value);
+      }
+      else if (pressure_alarm && p_data.value >= PRESSURE_RECOVER_KPA)
+      {
+        pressure_alarm = 0;
+        printf("[Alarm] Pressure recovered: %.*f kPa\r\n",
+               (int)p_data.decimals, p_data.value);
+      }
+      ui_need_refresh = 1;
       HAL_GPIO_TogglePin(LED0_GPIO_Port, LED0_Pin);
-      printf("Pressure = %.*f %s (raw=%d, dec=%u)\r\n",
-             (int)p_data.decimals, p_data.value, p_data.unit_str,
+      printf("Pressure = %.*f kPa (raw=%d, dec=%u)\r\n",
+             (int)p_data.decimals, p_data.value,
              p_data.raw_value, p_data.decimals);
     }
     /* 2. 气路非阻塞时序状态机：开阀-->开泵采样-->停泵-->关阀 */
     switch (gas_state) {
       case GAS_STATE_IDLE:     //开阀
-        if (now - gas_state_tick >= GAS_SAMPLE_TIME_MS) {
+        if (now - gas_state_tick >= GAS_IDLE_TIME_MS) {
           gas_state_tick = now;
           HAL_GPIO_WritePin(VALVE1_GPIO_Port, VALVE1_Pin, GPIO_PIN_SET);
+          valve_open = 1;
           gas_state = GAS_STATE_VALVE_PRE_OPEN;
+          ui_need_refresh = 1;
           printf("[Gas] 1. Valve OPEN\r\n");
         }
         break;
@@ -152,8 +185,10 @@ int main(void)
         if (now - gas_state_tick >= GAS_VAVLE_LEAD_TIME_MS) {
           gas_state_tick = now;
           HAL_GPIO_WritePin(PUMP1_GPIO_Port, PUMP1_Pin, GPIO_PIN_SET);
+          pump_on = 1;
           gas_state = GAS_STATE_SAMPLING;
-          printf("[Gas] 2. Pump ON (Sampling)\r\n)");
+          ui_need_refresh = 1;
+          printf("[Gas] 2. Pump ON (Sampling)\r\n");
         }
         break;
 
@@ -161,8 +196,10 @@ int main(void)
         if (now - gas_state_tick >= GAS_SAMPLE_TIME_MS) {
           gas_state_tick = now;
           HAL_GPIO_WritePin(PUMP1_GPIO_Port, PUMP1_Pin, GPIO_PIN_RESET);
+          pump_on = 0;
           gas_state = GAS_STATE_PUMP_POST_STOP;
-          printf("[Gas] 3. Pump OFF\r\n)");
+          ui_need_refresh = 1;
+          printf("[Gas] 3. Pump OFF\r\n");
         }
         break;
 
@@ -170,7 +207,9 @@ int main(void)
         if (now - gas_state_tick >= GAS_VAVLE_LAG_TIME_MS) {
           gas_state_tick = now;
           HAL_GPIO_WritePin(VALVE1_GPIO_Port, VALVE1_Pin, GPIO_PIN_RESET);
+          valve_open = 0;
           gas_state = GAS_STATE_IDLE;
+          ui_need_refresh = 1;
           printf("[Gas] 4. Valve CLOSE\r\n");
         }
         break;
@@ -178,9 +217,40 @@ int main(void)
       default:
         HAL_GPIO_WritePin(PUMP1_GPIO_Port, PUMP1_Pin, GPIO_PIN_RESET);
         HAL_GPIO_WritePin(VALVE1_GPIO_Port, VALVE1_Pin, GPIO_PIN_RESET);
+        valve_open = 0;
+        pump_on = 0;
         gas_state = GAS_STATE_IDLE;
         gas_state_tick = now;
+        ui_need_refresh = 1;
         break;
+    }
+
+    /* 3. 定时或状态变化时局部刷新 LCD 界面 */
+    if (ui_need_refresh || (now - ui_last_tick >= LCD_UI_REFRESH_MS))
+    {
+      ui_last_tick = now;
+      ui_need_refresh = 0;
+
+      uint32_t phase_total = GAS_IDLE_TIME_MS;
+      if (gas_state == GAS_STATE_VALVE_PRE_OPEN)      phase_total = GAS_VAVLE_LEAD_TIME_MS;
+      else if (gas_state == GAS_STATE_SAMPLING)       phase_total = GAS_SAMPLE_TIME_MS;
+      else if (gas_state == GAS_STATE_PUMP_POST_STOP) phase_total = GAS_VAVLE_LAG_TIME_MS;
+
+      LCD_UI_Data_t ui_data = {
+        .pressure_valid   = pressure_valid,
+        .pressure_alarm   = pressure_alarm,
+        .pressure_val     = p_data.value,
+        .pressure_dec     = (uint8_t)p_data.decimals,
+        .pressure_unit    = "kPa",
+        .valve_open       = valve_open,
+        .pump_on          = pump_on,
+        .phase            = (UI_GasPhase_t)gas_state,
+        .phase_elapsed_ms = now - gas_state_tick,
+        .phase_total_ms   = phase_total,
+        .sample_time_ms   = GAS_SAMPLE_TIME_MS,
+        .cycle_total_ms   = GAS_CYCLE_TOTAL_MS,
+      };
+      LCD_UI_Update(&ui_data);
     }
 
     /* USER CODE END WHILE */

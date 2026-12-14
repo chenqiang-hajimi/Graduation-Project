@@ -34,7 +34,13 @@ enable_language(C ASM)
 # Create an executable object type
 add_executable(${CMAKE_PROJECT_NAME}
         Core/Inc/rs485_modbus.h
-        Core/Src/rs485_modbus.c)
+        Core/Src/rs485_modbus.c
+        Core/Inc/lcd_font.h
+        Core/Src/lcd_font.c
+        Core/Inc/st7789.h
+        Core/Src/st7789.c
+        Core/Inc/lcd_ui.h
+        Core/Src/lcd_ui.c)
 
 # Add STM32CubeMX generated sources
 add_subdirectory(cmake/stm32cubemx)
